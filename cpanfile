@@ -1,0 +1,9 @@
+requires 'Moo';
+requires 'Path::Tiny';
+requires 'JSON::MaybeXS';
+requires 'Capture::Tiny';
+requires 'namespace::clean';
+requires 'Getopt::Long';
+requires 'Term::ANSIColor';
+requires 'Digest::SHA';
+requires 'Time::HiRes';

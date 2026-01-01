@@ -1,0 +1,16 @@
+# PERL-TIMESHIFT Exclusions
+
+# Local execution data (Recordings, Blobs, Snapshots)
+.ptimeshift/
+
+# Temporary files
+*.tmp
+*.bak
+*.swp
+
+# OS-specific
+.DS_Store
+Thumbs.db
+
+# Diagnostic scripts
+debug_*.pl

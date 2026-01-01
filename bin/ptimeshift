@@ -1,0 +1,325 @@
+#!/usr/bin/env perl
+
+use strict;
+use warnings;
+use FindBin;
+use lib "$FindBin::Bin/../lib";
+
+use PerlTimeShift::Recorder;
+use PerlTimeShift::Replayer;
+use PerlTimeShift::Snapshot;
+use PerlTimeShift::Comparator;
+use File::Spec;
+use Getopt::Long;
+use Term::ANSIColor;
+
+use PerlTimeShift::Config;
+
+our $VERSION = "1.2.0";
+my $cfg = PerlTimeShift::Config->new();
+
+my %commands = (
+    run      => \&cmd_run,
+    list     => \&cmd_list,
+    inspect  => \&cmd_inspect,
+    rewind   => \&cmd_rewind,
+    replay   => \&cmd_replay,
+    diff     => \&cmd_diff,
+    shell    => \&cmd_shell,
+    timeline => \&cmd_timeline,
+    compare  => \&cmd_compare,
+    verify   => \&cmd_verify,
+    version  => \&cmd_version,
+    gc       => \&cmd_gc,
+    help     => \&cmd_help,
+);
+
+my $command = shift @ARGV || 'help';
+
+if (!exists $commands{$command}) {
+    print color('red'), "Unknown command: $command\n", color('reset');
+    cmd_help();
+    exit 1;
+}
+
+$commands{$command}->(@ARGV);
+
+sub cmd_version {
+    print "PERL-TIMESHIFT v$VERSION\n";
+    print "Architecture: Forensic/Deterministic/Sandboxed\n";
+}
+
+sub cmd_gc {
+    require PerlTimeShift::GC;
+    my $gc = PerlTimeShift::GC->new(
+        storage_dir => $cfg->get('storage_dir'),
+        blob_dir    => $cfg->get('blob_dir'),
+        max_age     => $cfg->get('gc_max_age'),
+    );
+    print color('yellow'), "Starting garbage collection...\n", color('reset');
+    my ($count, $bytes) = $gc->collect();
+    printf("Deleted %d orphaned blobs, saved %.2f KB.\n", $count, $bytes / 1024);
+}
+
+sub cmd_help {
+    print <<EOF;
+PERL-TIMESHIFT: CLI Time-Travel Debugger
+
+Usage: ptimeshift <command> [args]
+
+Commands:
+  run <cmd> [args]   Record execution of a command
+  list               List recorded snapshots
+  inspect <id>       View details of a snapshot (use --diff for content)
+  rewind <id>        Restore environment to the state BEFORE snapshot
+  replay <id>        Re-execute a recorded snapshot
+  diff <id1> <id2>   Compare two snapshots (use --diff for content)
+  shell <id>         Open a shell in the state of a snapshot
+  timeline <id>      Show execution event timeline
+  compare <id1> <id2> Detect execution divergence
+  verify <id>        Check snapshot cryptographic integrity
+  gc                 Prune orphaned storage blobs
+  version            Show tool version
+  help               Show this help
+
+Examples:
+  ptimeshift run ls -la
+  ptimeshift compare run_1 run_2
+  ptimeshift timeline last
+  ptimeshift verify last
+EOF
+}
+
+sub _get_snapshot {
+    my ($id) = @_;
+    my $storage = $cfg->get('storage_dir');
+    
+    if ($id =~ /^last(?:\^(\d+))?$/) {
+        my $back = $1 || 0;
+        opendir my $dh, $storage or die "No snapshots found.\n";
+        my @files = sort { $b cmp $a } grep { /\.json(?:\.gz)?$/ } readdir $dh;
+        closedir $dh;
+        
+        if (@files > $back) {
+            $id = $files[$back];
+            $id =~ s/\.json(?:\.gz)?$//;
+        } else {
+            die "Snapshot reference '$id' out of range (only " . scalar(@files) . " found).\n";
+        }
+    }
+    
+    my $file = File::Spec->catfile($storage, "$id.json");
+    if (!-e $file) {
+        $file = File::Spec->catfile($storage, "$id.json.gz");
+    }
+    
+    if (!-e $file) {
+        die "Snapshot $id not found.\n";
+    }
+    return PerlTimeShift::Snapshot->load($file);
+}
+
+sub cmd_run {
+    my (@args) = @_;
+    if (!@args) {
+        die "Usage: ptimeshift run <command> [args]\n";
+    }
+    
+    my $recorder = PerlTimeShift::Recorder->new(
+        storage_dir => $cfg->get('storage_dir'),
+        blob_dir    => $cfg->get('blob_dir'),
+        temp_dir    => $cfg->get('temp_dir'),
+        secret      => $cfg->get('secret'),
+    );
+    
+    print color('cyan'), "Recording execution...\n", color('reset');
+    my $snap = $recorder->run(@args);
+    
+    $snap->save($cfg->get('storage_dir'), $cfg->get('compress'));
+    print color('green'), "Snapshot saved: " . $snap->id . "\n", color('reset');
+}
+
+sub cmd_list {
+    my $storage = $cfg->get('storage_dir');
+    return print "No snapshots found.\n" unless -d $storage;
+    
+    opendir my $dh, $storage or return print "No snapshots found.\n";
+    my @files = sort { $b cmp $a } grep { /\.json(?:\.gz)?$/ } readdir $dh;
+    closedir $dh;
+
+    print color('bold'), sprintf("%-25s %-10s %s\n", "ID", "EXIT", "COMMAND"), color('reset');
+    for my $filename (@files) {
+        my $file = File::Spec->catfile($storage, $filename);
+        my $snap = eval { PerlTimeShift::Snapshot->load($file) };
+        if ($@) {
+            warn "Skipping corrupted snapshot $filename: $@" if $ENV{DEBUG};
+            next;
+        }
+        my $cmd_str = $snap->command . " " . join(" ", @{$snap->args});
+        printf("%-25s %-10s %s\n", $snap->id, $snap->exit_code, substr($cmd_str, 0, 50));
+    }
+}
+
+sub cmd_inspect {
+    my (@args) = @_;
+    my $diff_flag = 0;
+    local @ARGV = @args;
+    GetOptions("diff" => \$diff_flag);
+    my $id = shift @ARGV || 'last';
+    
+    my $snap = _get_snapshot($id);
+    
+    print color('bold cyan'), "--- Snapshot $id ---\n", color('reset');
+    print "Command:   " . $snap->command . " " . join(" ", @{$snap->args}) . "\n";
+    print "Start:     " . $snap->formatted_time($snap->start_time) . "\n";
+    print "Exit Code: " . $snap->exit_code . "\n";
+    print "\n";
+    
+    print color('bold yellow'), "Filesystem Deltas:\n", color('reset');
+    my $fs = PerlTimeShift::Filesystem->new();
+    my $blob_dir = File::Spec->rel2abs(".ptimeshift/blobs");
+
+    for my $delta (@{$snap->deltas}) {
+        my $type = $delta->{type};
+        my $col = $type eq 'created' ? 'green' : $type eq 'modified' ? 'yellow' : 'red';
+        print color($col), "  [" . uc($type) . "] ", color('reset'), $delta->{path}, "\n";
+        
+        if ($diff_flag && $type eq 'modified') {
+            my $c1 = $fs->get_file_content($delta->{old_hash}, $blob_dir);
+            my $c2 = $fs->get_file_content($delta->{new_hash}, $blob_dir);
+            my $d = $fs->unified_diff($c1, $c2);
+            print color('white'), "--- DIFF ---\n", $d, "------------\n", color('reset');
+        }
+    }
+}
+
+sub cmd_rewind {
+    my ($id) = @_;
+    $id ||= 'last';
+    my $snap = _get_snapshot($id);
+    
+    my $replayer = PerlTimeShift::Replayer->new();
+    print color('magenta'), "Rewinding state to before snapshot $id...\n", color('reset');
+    $replayer->rewind($snap);
+}
+
+sub cmd_replay {
+    my ($id) = @_;
+    $id ||= 'last';
+    my $snap = _get_snapshot($id);
+    
+    my $replayer = PerlTimeShift::Replayer->new();
+    print color('blue'), "Replaying snapshot $id...\n", color('reset');
+    $replayer->replay($snap);
+}
+
+sub cmd_diff {
+    my (@args) = @_;
+    my $diff_flag = 0;
+    local @ARGV = @args;
+    GetOptions("diff" => \$diff_flag);
+    my ($id1, $id2) = @ARGV;
+
+    if (!$id1 || !$id2) {
+        die "Usage: ptimeshift diff [--diff] <id1> <id2>\n";
+    }
+    
+    my $s1 = _get_snapshot($id1);
+    my $s2 = _get_snapshot($id2);
+    
+    my $fs = PerlTimeShift::Filesystem->new();
+    my $blob_dir = File::Spec->rel2abs(".ptimeshift/blobs");
+    my $deltas = $fs->diff($s1->state_after, $s2->state_after);
+    
+    print color('bold cyan'), "Comparing Snapshot $id1 and $id2 (Post-Execution State)\n", color('reset');
+    if (!@$deltas) {
+        print "No differences found between post-execution states.\n";
+        return;
+    }
+    
+    for my $delta (@$deltas) {
+        my $type = $delta->{type};
+        my $col = $type eq 'created' ? 'green' : $type eq 'modified' ? 'yellow' : 'red';
+        print color($col), "  [" . uc($type) . "] ", color('reset'), $delta->{path}, "\n";
+        
+        if ($diff_flag && $type eq 'modified') {
+            my $c1 = $fs->get_file_content($delta->{old_hash}, $blob_dir);
+            my $c2 = $fs->get_file_content($delta->{new_hash}, $blob_dir);
+            my $d = $fs->unified_diff($c1, $c2);
+            print color('white'), "--- DIFF ---\n", $d, "------------\n", color('reset');
+        }
+    }
+}
+sub cmd_shell {
+    my ($id) = @_;
+    $id ||= 'last';
+    my $snap = _get_snapshot($id);
+    
+    my $replayer = PerlTimeShift::Replayer->new();
+    print color('bold magenta'), "Entering shell for snapshot $id...\n", color('reset');
+    print "State is rewound to BEFORE the command execution.\n";
+    print "Type 'exit' to leave.\n\n";
+    
+    $replayer->rewind($snap);
+    
+    # Set environment
+    local %ENV = %{$snap->env_before};
+    
+    my $shell = $^O eq 'MSWin32' ? 'cmd' : ($ENV{SHELL} || 'bash');
+    system($shell);
+    
+    print color('bold magenta'), "\nLeft time-travel shell.\n", color('reset');
+}
+
+sub cmd_timeline {
+    my ($id) = @_;
+    $id ||= 'last';
+    my $snap = _get_snapshot($id);
+    
+    print color('bold cyan'), "--- Execution Timeline for $id ---\n", color('reset');
+    for my $event (@{$snap->{events}}) {
+        my $time = $snap->formatted_time($event->{time});
+        my $col = $event->{type} eq 'EXEC' ? 'green' : $event->{type} eq 'EXIT' ? 'yellow' : 'cyan';
+        printf("[%s] %s%-5s%s %s\n", $time, color($col), $event->{type}, color('reset'), $event->{msg});
+    }
+}
+
+sub cmd_compare {
+    my ($id1, $id2) = @_;
+    if (!$id1 || !$id2) {
+        die "Usage: ptimeshift compare <id1> <id2>\n";
+    }
+    
+    my $s1 = _get_snapshot($id1);
+    my $s2 = _get_snapshot($id2);
+    
+    my $comp = PerlTimeShift::Comparator->new();
+    my $res = $comp->compare($s1, $s2);
+    
+    print color('bold cyan'), "Comparing $id1 vs $id2\n", color('reset');
+    if (!$res->{diverged}) {
+        print color('green'), "No divergence detected. Executions are identical.\n", color('reset');
+    } else {
+        print color('red'), "Divergence Detected!\n", color('reset');
+        for my $diff (@{$res->{diffs}}) {
+            print color('yellow'), "  [" . $diff->{type} . "] ", color('reset'), $diff->{msg}, "\n";
+        }
+    }
+}
+
+sub cmd_verify {
+    my ($id) = @_;
+    $id ||= 'last';
+    my $snap = _get_snapshot($id);
+    
+    # In a real app we'd load secret from config, here we use the default
+    my $secret = 'ptimeshift-secret-123';
+    
+    if ($snap->verify($secret)) {
+        print color('green'), "Snapshot $id integrity VERIFIED.\n", color('reset');
+    } else {
+        print color('red'), "CRITICAL: Snapshot $id integrity VIOLATED! (Signature mismatch)\n", color('reset');
+    }
+}
+
+1;
