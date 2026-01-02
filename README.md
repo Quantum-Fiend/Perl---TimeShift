@@ -125,4 +125,4 @@ $env:PTIMESHIFT_SECRET="your-secure-key"
 ---
 
 ## 📜 License
-Internal Enterprise License (MIT). Created with 💎 by **Antigravity**.
+Internal Enterprise License (MIT). Created with 💎 by **Troff Junkie**.
